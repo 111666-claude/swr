@@ -173,3 +173,34 @@ export {
   TriggerWithoutArgs,
   TriggerWithOptionsArgs
 }
+
+// Transactional multi-key mutations with generation fences and reversible
+// snapshots. Available from both `swr` (`mutateTransaction`) and
+// `swr/mutation` (`useMutationTransaction`).
+export { useMutationTransaction } from './transaction'
+export type {
+  UseMutationTransactionResponse,
+  UseMutationTransactionStatus,
+  UseMutationTransactionExecuteOptions
+} from './transaction'
+export {
+  mutateTransaction,
+  runMutationTransaction,
+  MutationTransactionCancelledError
+} from '../_internal'
+export type {
+  MutateTransaction,
+  MutationTransactionStep,
+  MutationStepContext,
+  MutationTransactionOptions,
+  MutationStepStatus,
+  MutationStepOutcome,
+  MutationTransactionStatus,
+  MutationTransactionSettledStatus,
+  MutationTransactionResult,
+  MutationTransactionSettledResult,
+  MutationTransactionSuccess,
+  MutationTransactionFailed,
+  MutationTransactionCancelled,
+  MutationTransactionDuplicate
+} from '../_internal'

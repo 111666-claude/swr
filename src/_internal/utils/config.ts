@@ -13,6 +13,8 @@ import { initCache } from './cache'
 import { preset } from './web-preset'
 import { slowConnection } from './env'
 import { isUndefined, noop, mergeObjects } from './shared'
+import { runMutationTransaction } from './mutation-transaction'
+import type { MutateTransaction } from './mutation-transaction'
 
 import { dequal } from 'dequal/lite'
 
@@ -53,6 +55,14 @@ const [cache, mutate, , , unload, revalidateTag] = initCache(new Map()) as [
   TagRevalidator
 ]
 export { cache, mutate, unload, revalidateTag, compare }
+
+/**
+ * Transactional multi-key mutation bound to the default global cache.
+ * For a cache provided via `SWRConfig`, use `useMutationTransaction` or call
+ * `runMutationTransaction(config.cache, steps, options)` directly.
+ */
+export const mutateTransaction: MutateTransaction = (steps, options) =>
+  runMutationTransaction(cache, steps, options)
 
 // Default config
 export const defaultConfig: FullConfiguration = mergeObjects(

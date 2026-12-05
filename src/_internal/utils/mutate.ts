@@ -1,5 +1,6 @@
 import { serialize } from './serialize'
 import { createCacheHelper } from './helper'
+import { beginMutationLease } from './mutation-coordinator'
 import {
   isFunction,
   isUndefined,
@@ -129,6 +130,12 @@ export async function internalMutate<Data>(
     const beforeMutationTs = getTimestamp()
     MUTATION[key] = [beforeMutationTs, 0]
 
+    // Acquire the per-key generation lease with a reversible snapshot. From
+    // this point on, only this generation may commit or roll the mutation
+    // back; a newer mutation/transaction/unload bumps the generation and the
+    // stale continuation's writes are refused.
+    const lease = beginMutationLease(cache, key)
+
     const hasOptimisticData = !isUndefined(optimisticData)
     const state = get()
 
@@ -180,22 +187,28 @@ export async function internalMutate<Data>(
         // transforming the data.
         populateCache = true
 
-        // Reset data to be the latest committed data, and clear the `_c` value.
-        set({ data: committedData, _c: UNDEFINED })
+        // Reset data to the committed baseline and clear the `_c` value. The
+        // write is generation-fenced: if a newer mutation/transaction has taken
+        // the key (or the coordinator was invalidated), restoring this old
+        // baseline would overwrite data that arrived meanwhile, so the stale
+        // rollback is skipped and the current owner is left in control.
+        lease.restore({ data: committedData, _c: UNDEFINED })
       }
     }
 
     // If we should write back the cache after request.
-    if (populateCache) {
-      if (!isError) {
-        // Transform the result into data.
-        if (isFunction(populateCache)) {
-          const populateCachedData = populateCache(data, committedData)
-          set({ data: populateCachedData, error: UNDEFINED, _c: UNDEFINED })
-        } else {
-          // Only update cached data and reset the error if there's no error. Data can be `undefined` here.
-          set({ data, error: UNDEFINED, _c: UNDEFINED })
-        }
+    if (populateCache && !isError && lease.isCurrent()) {
+      // Transform the result into data.
+      if (isFunction(populateCache)) {
+        const populateCachedData = populateCache(data, committedData)
+        lease.write({
+          data: populateCachedData,
+          error: UNDEFINED,
+          _c: UNDEFINED
+        })
+      } else {
+        // Only update cached data and reset the error if there's no error. Data can be `undefined` here.
+        lease.write({ data, error: UNDEFINED, _c: UNDEFINED })
       }
     }
 
@@ -205,8 +218,12 @@ export async function internalMutate<Data>(
     // Update existing SWR Hooks' internal states:
     Promise.resolve(startRevalidate()).then(() => {
       // The mutation and revalidation are ended, we can clear it since the data is
-      // not an optimistic value anymore.
-      set({ _c: UNDEFINED })
+      // not an optimistic value anymore. Only do so while this generation still
+      // owns the key, otherwise a newer mutation's committed backup (`_c`) would
+      // be cleared by this stale continuation.
+      if (lease.isCurrent()) {
+        set({ _c: UNDEFINED })
+      }
     })
 
     // Throw error or return data

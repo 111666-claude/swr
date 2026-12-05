@@ -9,6 +9,7 @@ export {
   defaultConfig,
   cache,
   mutate,
+  mutateTransaction,
   unload,
   revalidateTag,
   compare
@@ -21,6 +22,41 @@ export * from './utils/helper'
 export * from './utils/shared'
 export { mergeConfigs } from './utils/merge-config'
 export { internalMutate } from './utils/mutate'
+export {
+  runMutationTransaction,
+  executeMutationTransaction,
+  MutationTransactionCancelledError
+} from './utils/mutation-transaction'
+export type {
+  MutateTransaction,
+  MutationTransactionStep,
+  MutationStepContext,
+  MutationTransactionOptions,
+  MutationStepStatus,
+  MutationStepOutcome,
+  MutationTransactionStatus,
+  MutationTransactionSettledStatus,
+  MutationTransactionResult,
+  MutationTransactionSettledResult,
+  MutationTransactionBase,
+  MutationTransactionSuccess,
+  MutationTransactionFailed,
+  MutationTransactionCancelled,
+  MutationTransactionDuplicate
+} from './utils/mutation-transaction'
+export {
+  beginMutationLease,
+  getMutationGeneration,
+  registerMutationRun,
+  unregisterMutationRun,
+  invalidateMutationCoordinator,
+  createMutationAbortController
+} from './utils/mutation-coordinator'
+export type {
+  MutationLease,
+  MutationSnapshot,
+  MutationRunRegistration
+} from './utils/mutation-coordinator'
 export { normalize } from './utils/normalize-args'
 export { withArgs } from './utils/resolve-args'
 export { serialize } from './utils/serialize'

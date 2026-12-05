@@ -2,6 +2,7 @@ import { defaultConfigOptions } from './web-preset'
 import { IS_SERVER } from './env'
 import { UNDEFINED, mergeObjects, noop } from './shared'
 import { internalMutate } from './mutate'
+import { invalidateMutationCoordinator } from './mutation-coordinator'
 import { SWRGlobalState } from './global-state'
 import { getTimestamp } from './timestamp'
 import * as revalidateEvents from '../events'
@@ -134,6 +135,12 @@ export const initCache = <Data = any>(
       for (const key in FETCH) delete FETCH[key]
       for (const key in PRELOAD) delete PRELOAD[key]
       for (const key in MUTATION) MUTATION[key] = [ts, ts]
+
+      // Fence generation-leased mutations and transactions as well: bump every
+      // per-key generation and abort in-flight transaction runs so continuations
+      // that resolve after the clear cannot commit or restore stale snapshots.
+      invalidateMutationCoordinator(provider)
+
       for (const tag in tagKeys) delete tagKeys[tag]
       for (const key in keyTags) delete keyTags[key]
 

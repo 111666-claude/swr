@@ -1,4 +1,5 @@
 import { screen, fireEvent, createEvent } from '@testing-library/react'
+import { act } from 'react'
 import useSWR from 'swr'
 import {
   nextTick as waitForNextTick,
@@ -6,6 +7,15 @@ import {
   createKey,
   mockVisibilityHidden
 } from './utils'
+
+const goOffline = () =>
+  act(async () => {
+    fireEvent(window, createEvent('offline', window))
+  })
+const goOnline = () =>
+  act(async () => {
+    fireEvent(window, createEvent('online', window))
+  })
 
 describe('useSWR - reconnect', () => {
   it('should revalidate on reconnect by default', async () => {
@@ -26,9 +36,11 @@ describe('useSWR - reconnect', () => {
 
     await waitForNextTick()
 
-    // trigger reconnect
-    fireEvent(window, createEvent('offline', window))
-    fireEvent(window, createEvent('online', window))
+    // trigger reconnect. Flush the deferred `offline` dispatch first so the
+    // following `online` event is observed as a genuine reconnection edge.
+    await goOffline()
+    await waitForNextTick()
+    await goOnline()
 
     await screen.findByText('data: 1')
   })
@@ -54,9 +66,11 @@ describe('useSWR - reconnect', () => {
 
     await waitForNextTick()
 
-    // trigger reconnect
-    fireEvent(window, createEvent('offline', window))
-    fireEvent(window, createEvent('online', window))
+    // trigger reconnect. Flush the deferred `offline` dispatch first so the
+    // following `online` event is observed as a genuine reconnection edge.
+    await goOffline()
+    await waitForNextTick()
+    await goOnline()
 
     // should not be revalidated
     screen.getByText('data: 0')
@@ -83,9 +97,11 @@ describe('useSWR - reconnect', () => {
 
     await waitForNextTick()
 
-    // trigger reconnect
-    fireEvent(window, createEvent('offline', window))
-    fireEvent(window, createEvent('online', window))
+    // trigger reconnect. Flush the deferred `offline` dispatch first so the
+    // following `online` event is observed as a genuine reconnection edge.
+    await goOffline()
+    await waitForNextTick()
+    await goOnline()
 
     // should not be revalidated
     screen.getByText('data: 0')
@@ -114,9 +130,11 @@ describe('useSWR - reconnect', () => {
 
     const resetVisibility = mockVisibilityHidden()
 
-    // trigger reconnect
-    fireEvent(window, createEvent('offline', window))
-    fireEvent(window, createEvent('online', window))
+    // trigger reconnect. Flush the deferred `offline` dispatch first so the
+    // following `online` event is observed as a genuine reconnection edge.
+    await goOffline()
+    await waitForNextTick()
+    await goOnline()
 
     // should not be revalidated
     screen.getByText('data: 0')

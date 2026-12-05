@@ -1,4 +1,9 @@
-import { defaultConfigOptions } from './web-preset'
+import {
+  defaultConfigOptions,
+  preset,
+  onWindowEvent,
+  offWindowEvent
+} from './web-preset'
 import { IS_SERVER } from './env'
 import { UNDEFINED, mergeObjects, noop } from './shared'
 import { internalMutate } from './mutate'
@@ -203,21 +208,76 @@ export const initCache = <Data = any>(
               )
             )
           )
-          const releaseReconnect = opts.initReconnect(
-            setTimeout.bind(
-              UNDEFINED,
-              revalidateAllKeys.bind(
+
+          let releaseReconnect: void | (() => void)
+          let offConnectivityEvents: (() => void) | undefined
+
+          if (opts.initReconnect === defaultConfigOptions.initReconnect) {
+            // The default web initializer drives window `online`/`offline`
+            // events. Browsers can emit more than one `online` event per
+            // connectivity restoration, and the default cache eagerly registers
+            // a second listener set when a custom provider mounts. Collapse
+            // every `online` event that does not follow an `offline` one into
+            // the preceding offline -> online edge, so one reconnection
+            // revalidates each key exactly once. The state lives here, per
+            // cache provider.
+            let reconnectGeneration = 0
+            let lastDispatchedGeneration = 0
+            const dispatchReconnect = () => {
+              if (reconnectGeneration > lastDispatchedGeneration) {
+                lastDispatchedGeneration = reconnectGeneration
+                revalidateAllKeys(
+                  EVENT_REVALIDATORS,
+                  revalidateEvents.RECONNECT_EVENT
+                )
+              }
+            }
+            releaseReconnect = opts.initReconnect(
+              setTimeout.bind(UNDEFINED, dispatchReconnect)
+            )
+
+            // Count genuine offline -> online transitions through the
+            // environment-safe window binder (a no-op where window events do
+            // not exist). Seed from the current connectivity so a provider
+            // mounting while already offline revalidates on the next edge; a
+            // stray `online` while connected is ignored.
+            let wasOffline = !preset.isOnline()
+            const onConnectivityOffline = () => {
+              wasOffline = true
+            }
+            const onConnectivityOnline = () => {
+              if (wasOffline) {
+                wasOffline = false
+                reconnectGeneration++
+              }
+            }
+            onWindowEvent('offline', onConnectivityOffline)
+            onWindowEvent('online', onConnectivityOnline)
+            offConnectivityEvents = () => {
+              offWindowEvent('offline', onConnectivityOffline)
+              offWindowEvent('online', onConnectivityOnline)
+            }
+          } else {
+            // Custom initializers (e.g. React Native) keep their original
+            // revalidation semantics: every callback dispatches directly.
+            releaseReconnect = opts.initReconnect(
+              setTimeout.bind(
                 UNDEFINED,
-                EVENT_REVALIDATORS,
-                revalidateEvents.RECONNECT_EVENT
+                revalidateAllKeys.bind(
+                  UNDEFINED,
+                  EVENT_REVALIDATORS,
+                  revalidateEvents.RECONNECT_EVENT
+                )
               )
             )
-          )
+          }
+
           unmount = () => {
             // eslint-disable-next-line @typescript-eslint/no-unused-expressions
             releaseFocus && releaseFocus()
             // eslint-disable-next-line @typescript-eslint/no-unused-expressions
             releaseReconnect && releaseReconnect()
+            if (offConnectivityEvents) offConnectivityEvents()
             // When un-mounting, we need to remove the cache provider from the state
             // storage too because it's a side-effect. Otherwise, when re-mounting we
             // will not re-register those event listeners.

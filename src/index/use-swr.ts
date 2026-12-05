@@ -222,6 +222,20 @@ export const useSWRHandler = <Data = any, Error = any>(
   const getConfig = () => configRef.current
   const isActive = () => getConfig().isVisible() && getConfig().isOnline()
 
+  // Same-generation dedupe for soft revalidations. Focus and reconnect events
+  // can fire together (or more than once) within a single task, and every
+  // mounted hook gets its own dispatch. The first one starts the revalidation;
+  // the rest of the generation await the same promise instead of starting
+  // another one once it settles.
+  const dedupeSoftRevalidateRef = useRef<Promise<boolean> | undefined>(
+    UNDEFINED
+  )
+  // Bumped on every effect setup. The unmount cleanup defers dropping the
+  // shared request marker to a microtask and checks this value, so React
+  // StrictMode's synchronous setup -> cleanup -> setup cycle (a remount that
+  // is not a real unmount) does not tear down an in-flight request.
+  const mountGenerationRef = useRef(0)
+
   const [getCache, setCache, subscribeCache, getInitialCache] =
     createCacheHelper<
       Data,
@@ -816,6 +830,28 @@ export const useSWRHandler = <Data = any, Error = any>(
       nextFocusRevalidatedAt = initNow + getConfig().focusThrottleInterval
     }
 
+    // Merge every soft revalidation triggered within the same generation
+    // (one task): focus and reconnect events can be dispatched together or
+    // multiple times for a single user action, and each mounted hook on the
+    // key receives its own dispatch. The first trigger starts the work; every
+    // trigger queued before it settles awaits the same promise instead of
+    // starting another revalidation once it has finished.
+    const coalescedSoftRevalidate = () => {
+      const inFlight = dedupeSoftRevalidateRef.current
+      if (!isUndefined(inFlight)) {
+        return inFlight
+      }
+      const promise = softRevalidate()
+      dedupeSoftRevalidateRef.current = promise
+      const release = () => {
+        if (dedupeSoftRevalidateRef.current === promise) {
+          dedupeSoftRevalidateRef.current = UNDEFINED
+        }
+      }
+      promise.then(release, release)
+      return promise
+    }
+
     // Expose revalidators to global event listeners. So we can trigger
     // revalidation from the outside.
     const onRevalidate = (
@@ -834,11 +870,11 @@ export const useSWRHandler = <Data = any, Error = any>(
           isActive()
         ) {
           nextFocusRevalidatedAt = now + getConfig().focusThrottleInterval
-          softRevalidate()
+          coalescedSoftRevalidate()
         }
       } else if (type == revalidateEvents.RECONNECT_EVENT) {
         if (getConfig().revalidateOnReconnect && isActive()) {
-          softRevalidate()
+          coalescedSoftRevalidate()
         }
       } else if (type == revalidateEvents.MUTATE_EVENT) {
         return revalidate()
@@ -856,6 +892,10 @@ export const useSWRHandler = <Data = any, Error = any>(
     }
 
     const unsubEvents = subscribeCallback(key, EVENT_REVALIDATORS, onRevalidate)
+
+    // A new effect generation invalidates any cleanup deferred by a previous
+    // (StrictMode) setup.
+    const effectGeneration = ++mountGenerationRef.current
 
     // Mark the component as mounted and update corresponding refs.
     unmountedRef.current = false
@@ -886,6 +926,30 @@ export const useSWRHandler = <Data = any, Error = any>(
       unmountedRef.current = true
 
       unsubEvents()
+
+      // A pending same-generation merge must never resolve against a hook that
+      // no longer exists.
+      dedupeSoftRevalidateRef.current = UNDEFINED
+
+      // When the last hook mounted on this key unmounts, the shared in-flight
+      // request marker would otherwise outlive every subscriber. A later mount
+      // with the same key would inherit the stale (possibly never-settling)
+      // promise, keep showing `isLoading` forever and never start its own
+      // request. Once no revalidator remains for the key nobody owns that
+      // request, so drop the marker and let the next mount start fresh.
+      //
+      // This is deferred to a microtask: React StrictMode runs setup ->
+      // cleanup -> setup synchronously in one commit, so if a fresh setup
+      // bumps `mountGenerationRef` before the microtask runs, this cleanup
+      // belongs to a simulated remount and the request must stay alive.
+      Promise.resolve().then(() => {
+        if (mountGenerationRef.current !== effectGeneration) {
+          return
+        }
+        if (!EVENT_REVALIDATORS[key] || EVENT_REVALIDATORS[key].length === 0) {
+          delete FETCH[key]
+        }
+      })
     }
   }, [key])
 

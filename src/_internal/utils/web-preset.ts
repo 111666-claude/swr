@@ -13,7 +13,7 @@ let online = true
 const isOnline = () => online
 
 // For node and React Native, `add/removeEventListener` doesn't exist on window.
-const [onWindowEvent, offWindowEvent] =
+export const [onWindowEvent, offWindowEvent] =
   isWindowDefined && window.addEventListener
     ? [
         window.addEventListener.bind(window),
@@ -41,7 +41,9 @@ const initFocus = (callback: () => void) => {
 }
 
 const initReconnect = (callback: () => void) => {
-  // revalidate on reconnected
+  // revalidate on reconnected. The connectivity edge bookkeeping lives in
+  // `initCache`, which owns the per-provider revalidation dispatch, so repeated
+  // `online` events of a single reconnection collapse into one revalidation.
   const onOnline = () => {
     online = true
     callback()

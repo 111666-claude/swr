@@ -9,6 +9,7 @@ export { mutate } from '../_internal'
 export { unload } from '../_internal'
 export { revalidateTag } from '../_internal'
 export { preload } from '../_internal'
+export { createHydrationCoordinator } from '../_internal'
 
 // Config
 
@@ -40,5 +41,15 @@ export type {
   Unloader,
   UnloadOptions,
   TagRevalidator,
-  CacheData
+  CacheData,
+  HydrationCoordinator,
+  HydrationCoordinatorOptions,
+  HydrationRequest,
+  HydrationGate,
+  HydrationCommitContext,
+  HydrationTerminalRecord,
+  HydrationTerminalStatus,
+  HydrationDiscardReason,
+  HydrationSettlement,
+  HydrationSignalLike
 } from '../_internal'

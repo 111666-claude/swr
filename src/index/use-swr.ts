@@ -23,7 +23,8 @@ import {
   revalidateEvents,
   mergeObjects,
   isPromiseLike,
-  noop
+  noop,
+  getHydrationCoordinator
 } from '../_internal'
 import type {
   State,
@@ -36,7 +37,8 @@ import type {
   RevalidateEvent,
   StateDependencies,
   GlobalState,
-  CacheData
+  CacheData,
+  HydrationGate
 } from '../_internal'
 
 const use =
@@ -98,37 +100,6 @@ const markCacheDataConsumed = (
     consumedCacheData.set(cacheData, consumedKeys)
   }
   consumedKeys.add(key)
-}
-
-const commitCacheData = <Data>({
-  value,
-  getCacheData,
-  canCommit,
-  setCache
-}: {
-  value: CacheData<Data>[string]
-  getCacheData: () => Data | undefined
-  canCommit: () => boolean
-  setCache: (
-    state: { data: Data; error: undefined } | { error: unknown }
-  ) => void
-}) => {
-  const commit = (
-    state: { data: Data; error: undefined } | { error: unknown }
-  ) => {
-    if (canCommit() && isUndefined(getCacheData())) {
-      setCache(state)
-    }
-  }
-
-  Promise.resolve(value).then(
-    data => {
-      commit({ data, error: UNDEFINED })
-    },
-    error => {
-      commit({ error })
-    }
-  )
 }
 
 type DefinitelyTruthy<T> = false extends T
@@ -201,6 +172,11 @@ export const useSWRHandler = <Data = any, Error = any>(
   const globalState = SWRGlobalState.get(cache) as GlobalState
   const [EVENT_REVALIDATORS, MUTATION, FETCH, PRELOAD, , , , , , registerTags] =
     globalState
+
+  // Per-cache hydration supervisor: version + key + generation fencing,
+  // idempotent snapshot hydration, terminal records and a bounded
+  // concurrency lane. It follows the cache provider's lifecycle.
+  const hydration = getHydrationCoordinator(cache)
 
   // `key` is the identifier of the SWR internal state,
   // `fnArg` is the argument/arguments parsed from the key, which will be passed
@@ -388,6 +364,18 @@ export const useSWRHandler = <Data = any, Error = any>(
     _k: Key
     key: string
     cacheData?: CacheData
+    // Unload generation captured when the suspense snapshot was first
+    // observed, so a snapshot that resolves after `unload()` cannot repopulate
+    // the cleared cache in the layout commit.
+    unloadGeneration: number
+  } | null>(null)
+  // First-observation bookkeeping for the suspense cacheData snapshot. The
+  // generation is captured on the pending render (before React suspends),
+  // not on the resolution render.
+  const suspenseStartRef = useRef<{
+    key: string
+    identity: unknown
+    unloadGeneration: number
   } | null>(null)
 
   let returnedData = keepPreviousData
@@ -491,6 +479,9 @@ export const useSWRHandler = <Data = any, Error = any>(
       let loading = true
       let requestStarted = false
       let tagsRegistered = false
+      // Triple-fence gate for a request adopted from a server snapshot
+      // (`cacheData`). Undefined for ordinary fetcher requests.
+      let hydrationGate: HydrationGate | undefined
       const unloadGeneration = globalState[8]
       const opts = revalidateOpts || {}
       const registerSettledTags = () => {
@@ -581,6 +572,12 @@ export const useSWRHandler = <Data = any, Error = any>(
           // Key must be truthy if entering here.
           if (shouldUseRSCPreload) {
             markCacheDataConsumed(consumedCacheData, serverCacheData, key)
+            // Register the snapshot with the hydration coordinator so its
+            // version/key/generation triple can be validated at commit.
+            hydrationGate = hydration.beginGate(
+              key,
+              hydration.versionOf(key, preloadedData)
+            )
           }
           requestStarted = true
           FETCH[key] = [
@@ -613,6 +610,13 @@ export const useSWRHandler = <Data = any, Error = any>(
         // the request that fired later will always be kept.
         // The timestamp maybe be `undefined` or a number
         if (!FETCH[key] || FETCH[key][1] !== startAt) {
+          if (hydrationGate && shouldStartNewRequest) {
+            hydration.settleGate(hydrationGate, {
+              status: 'cancelled',
+              committed: false,
+              discardReason: 'superseded-request'
+            })
+          }
           if (shouldStartNewRequest) {
             if (callbackSafeguard()) {
               getConfig().onDiscarded(key)
@@ -623,6 +627,31 @@ export const useSWRHandler = <Data = any, Error = any>(
 
         // Clear error.
         finalState.error = UNDEFINED
+
+        // The hydration triple fence (snapshot version + key + request
+        // generation) must still be the current submission. A newer snapshot,
+        // an explicit cancellation or an unload invalidates this gate. The
+        // request marker above already covers newer FETCH requests; this
+        // fence covers snapshot-version/generation supersession and
+        // coordinator-driven cancellation.
+        if (hydrationGate && !hydrationGate.isCurrent()) {
+          const discardReason =
+            hydrationGate.discardReason() ?? 'stale-generation'
+          // Clear the loading flags so a canceled/superseded snapshot can
+          // never leave an `isLoading`/`isValidating` marker in the cache.
+          finalState.data = getCache().data
+          finishRequestAndUpdateState()
+          hydration.settleGate(hydrationGate, {
+            status: 'cancelled',
+            data: newData,
+            committed: false,
+            discardReason
+          })
+          if (shouldStartNewRequest && callbackSafeguard()) {
+            getConfig().onDiscarded(key)
+          }
+          return false
+        }
 
         // If there're other mutations(s), that overlapped with the current revalidation:
         // case 1:
@@ -647,6 +676,14 @@ export const useSWRHandler = <Data = any, Error = any>(
             mutationInfo[1] === 0)
         ) {
           finishRequestAndUpdateState()
+          if (hydrationGate && shouldStartNewRequest) {
+            hydration.settleGate(hydrationGate, {
+              status: 'cancelled',
+              data: newData,
+              committed: false,
+              discardReason: 'mutation-overlap'
+            })
+          }
           if (shouldStartNewRequest) {
             if (callbackSafeguard()) {
               getConfig().onDiscarded(key)
@@ -658,9 +695,46 @@ export const useSWRHandler = <Data = any, Error = any>(
         // For local state, compare and assign.
         const cacheData = getCache().data
 
+        // A server snapshot adopted as the request must not overwrite data
+        // the client produced while it was in flight through a path that does
+        // not touch SWR's mutation markers — most notably a direct manual
+        // cache write (`cache.set(key, state)`). At adoption the cache was
+        // empty (`shouldUseRSCPreload` requires it); different data now
+        // means the client changed the entry. Keep the client data, clear
+        // the loading markers and record the discard through the existing
+        // `onDiscarded` channel. Any later refresh is driven by the normal
+        // revalidation events / mount policy.
+        const isSnapshotRun = shouldStartNewRequest && shouldUseRSCPreload
+        if (
+          isSnapshotRun &&
+          !isUndefined(cacheData) &&
+          !compare(cacheData, newData)
+        ) {
+          finalState.data = cacheData
+          finishRequestAndUpdateState()
+          hydration.settleGate(hydrationGate!, {
+            status: 'success',
+            data: newData,
+            committed: false,
+            discardReason: 'cache-data-changed'
+          })
+          if (callbackSafeguard()) {
+            getConfig().onDiscarded(key)
+          }
+          return false
+        }
+
         // Since the compare fn could be custom fn
         // cacheData might be different from newData even when compare fn returns True
         finalState.data = compare(cacheData, newData) ? cacheData : newData
+
+        if (isSnapshotRun && hydrationGate) {
+          hydration.settleGate(hydrationGate, {
+            status: 'success',
+            data: newData,
+            committed: true
+          })
+        }
 
         // Trigger the successful callback if it's the original request.
         if (shouldStartNewRequest) {
@@ -671,6 +745,14 @@ export const useSWRHandler = <Data = any, Error = any>(
       } catch (err: any) {
         registerSettledTags()
         cleanupState()
+
+        if (hydrationGate && shouldStartNewRequest && shouldUseRSCPreload) {
+          hydration.settleGate(hydrationGate, {
+            status: 'failure',
+            error: err,
+            committed: false
+          })
+        }
 
         const currentConfig = getConfig()
         const { shouldRetryOnError } = currentConfig
@@ -760,7 +842,12 @@ export const useSWRHandler = <Data = any, Error = any>(
 
     preloadCacheRef.current = null
     markCacheDataConsumed(consumedCacheData, preloaded.cacheData, preloaded.key)
-    if (isUndefined(getCache().data)) {
+    // If `unload()` ran while the suspense snapshot was still pending, the
+    // cache was cleared and the unload generation advanced; skip the write
+    // so the resolved snapshot cannot restore deleted entries.
+    const stillSameUnloadGeneration =
+      globalState[8] === preloaded.unloadGeneration
+    if (stillSameUnloadGeneration && isUndefined(getCache().data)) {
       setCache({ data: preloaded.data, error: UNDEFINED, _k: preloaded._k })
     }
     if (PRELOAD[preloaded.key]) {
@@ -791,16 +878,51 @@ export const useSWRHandler = <Data = any, Error = any>(
     }
 
     markCacheDataConsumed(consumedCacheData, serverCacheData, key)
+    // Capture the mutation generation identity exactly as the previous
+    // commit gate did: a mutation that lands while the snapshot is pending
+    // replaces `MUTATION[key]` with a new tuple, so the stale snapshot must
+    // not commit over the mutation's data.
     const mutation = MUTATION[key]
-    commitCacheData({
-      value: preloadedData,
-      getCacheData: () => getCache().data,
-      canCommit: () =>
-        !unmountedRef.current &&
-        key === keyRef.current &&
-        MUTATION[key] === mutation,
-      setCache: state => setCache({ ...state, _k: fnArg })
-    })
+
+    // Route the snapshot through the hydration coordinator. The commit is
+    // only invoked when the triple fence (snapshot version + key + request
+    // generation) is current; the writer additionally re-checks hook
+    // liveness, the mutation marker and the cache occupancy. A mismatch is
+    // recorded as a discarded terminal and never writes the cache.
+    hydration
+      .hydrate({
+        key,
+        snapshot: preloadedData,
+        // Key the snapshot version off the per-key payload reference so a
+        // re-merged `cacheData` record (nested SWRConfig) still resolves to
+        // the same version for the same server snapshot.
+        snapshotIdentity: preloadedData,
+        commit: (value, _ctx) => {
+          if (
+            unmountedRef.current ||
+            key !== keyRef.current ||
+            MUTATION[key] !== mutation ||
+            !isUndefined(getCache().data)
+          ) {
+            return false
+          }
+          setCache({ data: value, error: UNDEFINED, _k: fnArg })
+          return true
+        },
+        commitError: err => {
+          if (
+            unmountedRef.current ||
+            key !== keyRef.current ||
+            MUTATION[key] !== mutation ||
+            !isUndefined(getCache().data)
+          ) {
+            return false
+          }
+          setCache({ error: err })
+          return true
+        }
+      })
+      .catch(noop)
   })
 
   // After mounted or key changed.
@@ -964,6 +1086,21 @@ export const useSWRHandler = <Data = any, Error = any>(
     let preloadData = UNDEFINED as Data | undefined
 
     if (shouldConsumePreload && hasCacheData) {
+      // Capture the unload generation on the first render that observes this
+      // snapshot — including the pending render where `use()` suspends — so
+      // the layout commit below can detect an `unload()` that raced the
+      // suspense resolution.
+      if (
+        suspenseStartRef.current?.key !== key ||
+        suspenseStartRef.current.identity !== preloadedData
+      ) {
+        suspenseStartRef.current = {
+          key,
+          identity: preloadedData,
+          unloadGeneration: globalState[8]
+        }
+      }
+
       preloadData =
         preloadedData && isPromiseLike(preloadedData)
           ? use(preloadedData)
@@ -976,7 +1113,8 @@ export const useSWRHandler = <Data = any, Error = any>(
           data: preloadData,
           _k: fnArg,
           key,
-          cacheData: serverCacheData
+          cacheData: serverCacheData,
+          unloadGeneration: suspenseStartRef.current.unloadGeneration
         }
       }
     } else {

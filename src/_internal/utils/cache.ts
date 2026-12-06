@@ -4,6 +4,10 @@ import { UNDEFINED, mergeObjects, noop } from './shared'
 import { internalMutate } from './mutate'
 import { SWRGlobalState } from './global-state'
 import { getTimestamp } from './timestamp'
+import {
+  peekHydrationCoordinator,
+  disposeHydrationCoordinator
+} from './hydration-coordinator'
 import * as revalidateEvents from '../events'
 
 import type {
@@ -133,6 +137,12 @@ export const initCache = <Data = any>(
       // deleted because ongoing mutations read them on resolution.
       for (const key in FETCH) delete FETCH[key]
       for (const key in PRELOAD) delete PRELOAD[key]
+      // Cancel every tracked hydration snapshot session. Their triple fences
+      // are invalidated and their continuations settle as `cancelled`, so a
+      // snapshot resolving after unload can neither write back nor leave a
+      // loading marker behind. The coordinator itself stays bound to the
+      // provider and serves the fresh requests the unload event may start.
+      peekHydrationCoordinator(provider)?.cancelAll('cache-unload')
       for (const key in MUTATION) MUTATION[key] = [ts, ts]
       for (const tag in tagKeys) delete tagKeys[tag]
       for (const key in keyTags) delete keyTags[key]
@@ -222,6 +232,10 @@ export const initCache = <Data = any>(
             // storage too because it's a side-effect. Otherwise, when re-mounting we
             // will not re-register those event listeners.
             SWRGlobalState.delete(provider)
+            // Close the per-provider hydration coordinator: cancel pending
+            // hydration runs and release concurrency permits so a torn-down
+            // provider leaves no background continuations behind.
+            disposeHydrationCoordinator(provider, 'cache-provider-unmount')
           }
         }
       }
